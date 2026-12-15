@@ -4,7 +4,7 @@ desc: 让 Coopanion 桌宠把聊天交给 AstrBot 里的大肥鱼回答。本机
 help: 自动运行。Coopanion 的「大肥鱼」模型供应商连到 http://127.0.0.1:6198/v1 。
 version: v0.8.0
 author: dafeiyu
-repo: https://github.com/qmqlloveytl/astrbot_plugin_coopanion_bridge
+repo: https://github.com/qmqloveytl/astrbot_plugin_coopanion_bridge
 tags:
   - 桌宠
   - Coopanion
