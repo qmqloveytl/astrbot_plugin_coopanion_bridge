@@ -32,7 +32,7 @@ import uuid
 
 from aiohttp import ClientSession, ClientTimeout, web
 
-from astrbot import logger
+from astrbot.api import logger
 from astrbot.api.event import filter
 from astrbot.api.message_components import Image, Plain, Record
 from astrbot.api.platform import AstrBotMessage, MessageMember, MessageType
@@ -43,7 +43,7 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 )
 
 NAME = "astrbot_plugin_coopanion_bridge"
-PLUGIN_VERSION = "0.8.0"
+PLUGIN_VERSION = "0.8.1"
 TOKEN_FILE_NAME = "coopanion-bridge-token.txt"
 
 

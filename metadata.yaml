@@ -2,7 +2,7 @@ name: astrbot_plugin_coopanion_bridge
 display_name: 大肥鱼桌宠桥
 desc: 让 Coopanion 桌宠把聊天交给 AstrBot 里的大肥鱼回答。本机 127.0.0.1 上的 OpenAI 兼容接口，只接受带令牌的请求。
 help: 自动运行。Coopanion 的「大肥鱼」模型供应商连到 http://127.0.0.1:6198/v1 。
-version: v0.8.0
+version: v0.8.1
 author: dafeiyu
 repo: https://github.com/qmqloveytl/astrbot_plugin_coopanion_bridge
 tags:

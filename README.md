@@ -13,9 +13,9 @@ Coopanion 侧的「大肥鱼」模型供应商把桌宠的每一条消息（打�
 
 | 组件 | 位置 | 作用 |
 | --- | --- | --- |
-| `astrbot_plugin_coopanion_bridge` 0.8.0（本插件） | AstrBot 插件 | 桥接服务本体 |
+| `astrbot_plugin_coopanion_bridge` 0.8.1（本插件） | AstrBot 插件 | 桥接服务本体 |
 | `cortico-provider-dafeiyu` 0.1.1 | Coopanion 扩展（模型供应商） | 把桌宠的请求转到本桥 |
-| `cortico-world-dafeiyu` 0.2.0 | Coopanion 扩展（World） | 「大肥鱼桥」状态面板、配置说明、主动消息（定时问候 / 空闲互动） |
+| `cortico-world-dafeiyu` 0.2.1 | Coopanion 扩展（World） | 「大肥鱼桥」状态面板、配置说明、主动消息（定时问候 / 空闲互动） |
 
 另两个扩展在 Coopanion 的扩展市场（或 npm 包 `cortico-provider-dafeiyu`、`cortico-world-dafeiyu`）里；
 完整图文步骤见 World 扩展附带的《使用说明书》。
@@ -34,10 +34,10 @@ Coopanion 侧的「大肥鱼」模型供应商把桌宠的每一条消息（打�
 3. 确认插件日志出现：
 
    ```
-   [coopanion-bridge] listening on http://127.0.0.1:6198/v1 (version: 0.8.0, ...)
+   [coopanion-bridge] listening on http://127.0.0.1:6198/v1 (version: 0.8.1, ...)
    ```
 
-   或浏览器打开 `http://127.0.0.1:6198/health`，应看到 `{"ok":true,...,"version":"0.8.0",...}`。
+   或浏览器打开 `http://127.0.0.1:6198/health`，应看到 `{"ok":true,...,"version":"0.8.1",...}`。
 4. 在 Coopanion 里装好另外两个扩展，新建模型供应商端点（模块选「大肥鱼 (AstrBot)」，地址 `http://127.0.0.1:6198/v1`，模型 `dafeiyu`，密钥填桥的令牌文件内容），启用 World 扩展。
    令牌文件默认在 AstrBot 数据目录 `plugin_data/astrbot_plugin_coopanion_bridge/coopanion-bridge-token.txt`，首次启动自动生成。
 
@@ -70,7 +70,7 @@ Coopanion 侧的「大肥鱼」模型供应商把桌宠的每一条消息（打�
 
 ## 接口
 
-- `GET /health`、`GET /v1/health`：`{"ok":true,"service":"coopanion-bridge","plugin":"astrbot_plugin_coopanion_bridge","version":"0.8.0",...}`（免鉴权，不含任何私密信息）
+- `GET /health`、`GET /v1/health`：`{"ok":true,"service":"coopanion-bridge","plugin":"astrbot_plugin_coopanion_bridge","version":"0.8.1",...}`（免鉴权，不含任何私密信息）
 - `GET /v1/models`、`POST /v1/chat/completions`：需 `Authorization: Bearer <令牌>`；同时带 `pet_say` 和 `end_turn` 工具的请求才走桌宠回合，其它请求返回空文本。支持 SSE 流式与普通 JSON。
 
 ## 隐私与安全
