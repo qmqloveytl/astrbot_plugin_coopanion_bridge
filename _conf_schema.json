@@ -1,0 +1,57 @@
+{
+  "listen_host": {
+    "description": "桥接服务监听地址（只建议 127.0.0.1）",
+    "type": "string",
+    "default": "127.0.0.1"
+  },
+  "listen_port": {
+    "description": "桥接服务端口（Coopanion 的供应商 Base URL 要与此一致）",
+    "type": "int",
+    "default": 6198
+  },
+  "token_file": {
+    "description": "访问令牌文件路径。留空 = 自动使用 AstrBot 插件数据目录下的 coopanion-bridge-token.txt（首次启动时自动生成）。令牌内容要与 Coopanion 供应商端点里填的密钥一致。",
+    "type": "string",
+    "default": ""
+  },
+  "platform_id": {
+    "description": "借用哪个 QQ 适配器的身份（AstrBot 平台配置里的 id）。留空时，如果只有唯一一个 aiocqhttp 平台，就自动用它。",
+    "type": "string",
+    "default": ""
+  },
+  "owner_id": {
+    "description": "必填：用哪位主人的私聊身份和会话（QQ 号）。桌宠消息会以这位主人的名义进入 AstrBot，和他的 QQ 私聊共用会话与记忆。",
+    "type": "string",
+    "default": ""
+  },
+  "owner_nickname": {
+    "description": "合成消息里的发送者昵称",
+    "type": "string",
+    "default": "主人"
+  },
+  "self_id": {
+    "description": "机器人自己的 QQ 号（可选）。留空时尝试从平台适配器探测；探测不到就用 owner_id。",
+    "type": "string",
+    "default": ""
+  },
+  "coopanion_url": {
+    "description": "Coopanion 的本地地址（可选）。用来从它的 /api/blob 取回主人发来的图片、表情包和语音原声文件。默认 http://127.0.0.1:17788；Coopanion 的网页端口改过的话，这里跟着改。",
+    "type": "string",
+    "default": "http://127.0.0.1:17788"
+  },
+  "log_content": {
+    "description": "调试用：在 AstrBot 日志里记录聊天原文、回复与工具参数片段。默认关闭；打开后聊天内容会被写进本机日志。",
+    "type": "bool",
+    "default": false
+  },
+  "timeout_seconds": {
+    "description": "等待 AstrBot 回答的最长秒数（含记忆检索、工具调用、分段发送）",
+    "type": "int",
+    "default": 180
+  },
+  "timeout_reply": {
+    "description": "等待超时时让桌宠说的话",
+    "type": "string",
+    "default": "呜……刚才想得太久卡住了，主人再说一次好不好喵……"
+  }
+}
