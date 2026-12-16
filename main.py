@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import math
 import os
@@ -43,7 +44,7 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 )
 
 NAME = "astrbot_plugin_coopanion_bridge"
-PLUGIN_VERSION = "0.8.1"
+PLUGIN_VERSION = "0.10.1"
 TOKEN_FILE_NAME = "coopanion-bridge-token.txt"
 
 
@@ -134,6 +135,46 @@ def _chat_body(body: str) -> str:
     return re.sub(r"^[^:：\n]{1,40}[:：]\s?", "", body, count=1).strip()
 
 
+def command_prefixes_from_config(cfg) -> list:
+    """从 AstrBot 配置里取有效的唤醒前缀（cmd_config.json 的 wake_prefix）。
+
+    空串、纯空白、非字符串一律不算，免得把普通聊天当成指令。
+    """
+    try:
+        raw = cfg.get("wake_prefix") if cfg is not None else None
+    except Exception:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    out = []
+    for prefix in raw or []:
+        if isinstance(prefix, str) and prefix.strip():
+            out.append(prefix)
+    return out
+
+
+def extract_pet_command(events, wake_prefixes):
+    """桌宠里打的话是不是一条 AstrBot 指令（如 "/help"）。
+
+    只在「这一帧恰好一条 typed/voice 事件、正文以一个唤醒前缀开头、前缀后面还有内容」
+    时返回原文（保留前缀，交给 AstrBot 管线自己去剥）；否则返回 None，走普通聊天。
+    """
+    if not wake_prefixes or len(events) != 1:
+        return None
+    tag, body = events[0]
+    if tag not in _CHAT_TAGS:
+        return None
+    text = _chat_body(body).strip()
+    if not text:
+        return None
+    for prefix in wake_prefixes:
+        if not isinstance(prefix, str) or not prefix:
+            continue
+        if text.startswith(prefix) and text[len(prefix):].strip():
+            return text
+    return None
+
+
 def build_pet_prompt(events) -> str:
     """把一帧桌宠事件转成给 AstrBot 大肥鱼看的一条私聊文本。
 
@@ -218,6 +259,150 @@ def chain_text(chain) -> str:
         return chain.get_plain_text() or ""
     except Exception:
         return ""
+
+
+_IMAGE_MAGIC = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
+
+
+def sniff_image_mime(data: bytes) -> str:
+    """按文件头认图片类型（png / jpeg / gif / webp）；不是这四种返回空串。"""
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        return ""
+    head = bytes(data[:16])
+    for magic, mime in _IMAGE_MAGIC:
+        if head.startswith(magic):
+            return mime
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+async def chain_images(chain) -> list[dict]:
+    """从 AstrBot 要发出去的消息链里取出图片组件，读成字节。
+
+    生图 / 画图插件（如 private_companion 的 Image）会把生成的图片放进回复的
+    MessageChain（Image 组件，可能是本地路径、file:// 或 base64://），链里通常
+    还有说明文字（Plain）。这里只收图片；读不到、不是图片或太大的跳过并记日志，
+    不影响文字回复。返回 [{bytes, mime, name}, …]。
+    """
+    if chain is None:
+        return []
+    comps = getattr(chain, "chain", None) or []
+    out: list[dict] = []
+    for comp in comps:
+        name = type(comp).__name__
+        if name != "Image" and not name.endswith("Image"):
+            continue
+        if len(out) >= MAX_ATTACHMENTS_PER_MESSAGE:
+            break
+        path = ""
+        try:
+            raw_path = getattr(comp, "path", None)
+            if isinstance(raw_path, str) and raw_path and os.path.isfile(raw_path):
+                path = raw_path
+            else:
+                got = comp.convert_to_file_path()
+                if asyncio.iscoroutine(got):
+                    got = await got
+                if isinstance(got, str) and got:
+                    path = got
+        except Exception as exc:
+            logger.warning(f"[coopanion-bridge] cannot resolve outgoing image: {exc!r}")
+            continue
+        if not path or not os.path.isfile(path):
+            logger.warning("[coopanion-bridge] outgoing image has no readable file")
+            continue
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(MAX_ATTACHMENT_BYTES + 1)
+        except Exception as exc:
+            logger.warning(f"[coopanion-bridge] cannot read outgoing image: {exc!r}")
+            continue
+        if not data:
+            continue
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            logger.warning(f"[coopanion-bridge] outgoing image too large (>{MAX_ATTACHMENT_BYTES} bytes), skipped")
+            continue
+        mime = sniff_image_mime(data)
+        if not mime:
+            logger.warning("[coopanion-bridge] outgoing image is not png/jpeg/webp/gif, skipped")
+            continue
+        out.append({"bytes": bytes(data), "mime": mime, "name": os.path.basename(path) or "image"})
+    return out
+
+
+def _strip_file_uri(ref: str) -> str:
+    """把 file:///D:/x.jpg 这种 URI 换成本地路径；不是 file:// 的原样返回。"""
+    p = ref.strip()
+    if p.lower().startswith("file://"):
+        p = p[7:]
+        if p.startswith("/") and len(p) > 2 and p[2] == ":":
+            p = p[1:]
+    return p
+
+
+def read_send_tool_image(item: dict) -> dict | None:
+    """从 send_message_to_user 的一个 image 条目里读出图片字节。
+
+    生图插件（比如 private_companion）画完图后，模型会调用 AstrBot 内置的
+    send_message_to_user 把图片直接发到 QQ。桌宠回合里我们把这个工具换成
+    代理：不发 QQ，把图片收进 bridge_images 交给桌宠气泡显示。
+    条目形如 {"type": "image", "path": "…jpg"}，也可能给 url（file://、
+    base64://、data:image/…;base64,…）。返回 {bytes, mime, name} 或 None。
+    """
+    if not isinstance(item, dict):
+        return None
+    data = b""
+    name = "image"
+    seen_ref = False
+    for key in ("path", "file", "url"):
+        ref = item.get(key)
+        if not isinstance(ref, str) or not ref.strip():
+            continue
+        seen_ref = True
+        ref = ref.strip()
+        low = ref.lower()
+        if low.startswith(("base64://", "data:")):
+            b64 = ref[9:] if low.startswith("base64://") else ref.partition(",")[2]
+            if low.startswith("data:") and ";base64" not in low.partition(",")[0]:
+                continue
+            try:
+                data = base64.b64decode(b64, validate=False)
+            except Exception:
+                data = b""
+            if data:
+                break
+            continue
+        p = _strip_file_uri(ref)
+        if os.path.isfile(p):
+            try:
+                with open(p, "rb") as fh:
+                    data = fh.read(MAX_ATTACHMENT_BYTES + 1)
+                name = os.path.basename(p) or "image"
+            except Exception as exc:
+                logger.warning(f"[coopanion-bridge] cannot read send_message_to_user image: {exc!r}")
+                data = b""
+            if data:
+                break
+    if not data:
+        if seen_ref:
+            logger.warning("[coopanion-bridge] send_message_to_user image could not be read")
+        return None
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        logger.warning(
+            f"[coopanion-bridge] send_message_to_user image too large (>{MAX_ATTACHMENT_BYTES} bytes), skipped"
+        )
+        return None
+    mime = sniff_image_mime(data)
+    if not mime:
+        logger.warning("[coopanion-bridge] send_message_to_user image is not png/jpeg/webp/gif, skipped")
+        return None
+    return {"bytes": bytes(data), "mime": mime, "name": name}
 
 
 # ---------------------------------------------------------------------------
@@ -948,9 +1133,12 @@ def build_see_self_result_prompt(result_text: str, images: int = 0, failed: int 
 class BridgeEvent(AiocqhttpMessageEvent):
     """一条合成的「主人在 QQ 私聊里说话」事件，回复被截留在内存里。"""
 
-    def __init__(self, message_str, message_obj, platform_meta, session_id):
-        super().__init__(message_str, message_obj, platform_meta, session_id, None)
-        self.is_wake = True
+    def __init__(self, message_str, message_obj, platform_meta, session_id, wake: bool = True, bot=None):
+        # bot 传平台真正的 aiocqhttp 客户端：有些插件（如 private_companion）靠
+        # 「这个事件是不是从该账号的客户端来的」来认领一轮对话，传 None 会被跳过。
+        super().__init__(message_str, message_obj, platform_meta, session_id, bot)
+        # wake=False 时把消息交给 AstrBot 的唤醒前缀检查，让 "/help" 这类指令能被指令处理器接住
+        self.is_wake = bool(wake)
         self.is_at_or_wake_command = True
         self.bridge_parts: list[str] = []
         self.bridge_sent = asyncio.Event()
@@ -960,6 +1148,8 @@ class BridgeEvent(AiocqhttpMessageEvent):
         self.pet_tool_calls: list[dict] = []
         # 这次请求里 Coopanion 给了哪些 pet_cua_* 工具（只有给了的才注入给 AstrBot）
         self.pet_tool_names: list[str] = []
+        # AstrBot 这一轮发回来的图片（例如生图 / 画图的结果），[{bytes, mime, name}, …]
+        self.bridge_images: list[dict] = []
 
     async def send(self, message) -> None:
         if message is None:
@@ -967,6 +1157,10 @@ class BridgeEvent(AiocqhttpMessageEvent):
         text = chain_text(message)
         if text:
             self.bridge_parts.append(text)
+            self.bridge_sent.set()
+        images = await chain_images(message)
+        if images:
+            self.bridge_images.extend(images)
             self.bridge_sent.set()
         self._has_send_oper = True
 
@@ -979,6 +1173,10 @@ class BridgeEvent(AiocqhttpMessageEvent):
                 if text:
                     self.bridge_parts.append(text)
                     self.bridge_sent.set()
+                images = await chain_images(chunk)
+                if images:
+                    self.bridge_images.extend(images)
+                    self.bridge_sent.set()
         finally:
             self._has_send_oper = True
 
@@ -987,6 +1185,76 @@ class BridgeEvent(AiocqhttpMessageEvent):
 
     async def stop_typing(self) -> None:
         return None
+
+    async def capture_outgoing(self, kwargs) -> int:
+        """send_message_to_user 在桌宠回合里被调用：不发 QQ，把内容收进这一轮的结果。
+
+        AstrBot 的 send_message_to_user 工具会绕过事件的 send()，直接经平台把消息
+        发到 QQ 会话；生图插件正是靠它把画好的图片交给用户。桌宠这边要的结果是
+        「大肥鱼在桌宠气泡里说话 / 显示图片」，所以把这部分拦截下来：文字进
+        bridge_parts，图片进 bridge_images，由 _ask_astrbot 收尾交给 pet_say。
+        返回抓到的条目数（0 表示 messages 为空或不认识）。
+        """
+        messages = kwargs.get("messages") if isinstance(kwargs, dict) else None
+        items = messages if isinstance(messages, list) else []
+        captured = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("type") or "").strip().lower()
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                if not self.bridge_parts or self.bridge_parts[-1] != text:
+                    self.bridge_parts.append(text)
+                self.bridge_sent.set()
+                # 让 AstrBot 的 respond 阶段知道这段正文已经通过 send_message_to_user 发过，
+                # 别再让模型的最终回复把同一句话重复一遍
+                try:
+                    plain = self.get_extra("_send_message_to_user_current_session_plain_texts", [])
+                    plain = list(plain) if isinstance(plain, list) else []
+                    if text not in plain:
+                        plain.append(text)
+                    self.set_extra("_send_message_to_user_current_session_plain_texts", plain)
+                except Exception:
+                    pass
+                captured += 1
+            if kind == "image":
+                got = read_send_tool_image(item)
+                if got:
+                    self.bridge_images.append(got)
+                    self.bridge_sent.set()
+                    captured += 1
+        if captured:
+            self._has_send_oper = True
+        return captured
+
+
+class BridgeOutgoingSendTool(FunctionTool):
+    """桌宠回合里顶替 AstrBot 的 send_message_to_user：内容不直发 QQ，改由桌宠气泡发出。
+
+    生图插件（private_companion）让模型调用 send_message_to_user 把图片发给使用者；
+    在桌宠回合里这条消息不该跑到 QQ，而应该出现在桌宠气泡里（pet_say 的 images）。
+    保留原工具的名字、描述和参数，模型照常调用；只把执行换成收进 BridgeEvent。
+    """
+
+    def __init__(self, original, event):
+        super().__init__(
+            name=original.name,
+            description=original.description,
+            parameters=original.parameters,
+            active=getattr(original, "active", True),
+            handler_module_path=getattr(original, "handler_module_path", None),
+        )
+        self._event = event
+
+    async def call(self, context, **kwargs):
+        event = self._event
+        try:
+            n = await event.capture_outgoing(kwargs)
+            logger.info(f"[coopanion-bridge] send_message_to_user intercepted -> pet bubble (items={n})")
+        except Exception as exc:
+            logger.warning(f"[coopanion-bridge] capture send_message_to_user failed: {exc!r}", exc_info=True)
+        return f"Message sent to session {event.unified_msg_origin}"
 
 
 # ---------------------------------------------------------------------------
@@ -1014,6 +1282,8 @@ class CoopanionBridge(Star):
         self._pet_last_arguments: dict = {}
         # 最近一次桌宠请求里 Coopanion 提供的全部工具名
         self._pet_tool_names: list[str] = []
+        # 最近一次 AstrBot 回合里发回来的图片（等 _start_pet_turn 转存给 Coopanion）
+        self._turn_images: list[dict] = []
         # 重试去重：external_event_frame 的 call_id -> 第一次返回的动作
         self._frame_cache: dict[str, dict] = {}
         self._frame_cache_order: list[str] = []
@@ -1047,7 +1317,17 @@ class CoopanionBridge(Star):
 
     @property
     def self_id(self) -> str:
-        return str(self.conf.get("self_id") or "").strip() or self._self_id
+        value = str(self.conf.get("self_id") or "").strip()
+        if value:
+            return value
+        # 没手填时每次现问平台：插件初始化时 aiocqhttp 可能还没连上，
+        # 那时查到的 _self_id 只是退回的 owner_id，不是机器人自己的 QQ。
+        fresh = self._load_self_id()
+        if fresh and fresh != self.owner_id:
+            self._self_id = fresh
+        elif not self._self_id:
+            self._self_id = fresh
+        return self._self_id or self.owner_id
 
     @property
     def log_content(self) -> bool:
@@ -1175,13 +1455,34 @@ class CoopanionBridge(Star):
             for tool in self._build_cua_tools(event):
                 req.func_tool.add_tool(tool)
                 added += 1
+            self._install_send_capture(event, req)
         except Exception as exc:
             logger.warning(f"[coopanion-bridge] cannot inject pet tools: {exc!r}", exc_info=True)
             added = 0
         logger.info(
             f"[coopanion-bridge] pet request hook: env={len(env)} chars, tools+={added}, "
+            f"total={len(getattr(getattr(req, 'func_tool', None), 'tools', ()) or ())}, "
             f"cua={len(cua_names)}, see_self={see_self}, system={len(req.system_prompt or '')} chars"
         )
+
+    def _install_send_capture(self, event: BridgeEvent, req) -> None:
+        """把 AstrBot 的 send_message_to_user 换成只收不发的代理（仅对这条桌宠事件）。"""
+        toolset = getattr(req, "func_tool", None)
+        tools = list(getattr(toolset, "tools", ()) or ())
+        replaced = 0
+        for i, tool in enumerate(tools):
+            if getattr(tool, "name", None) != "send_message_to_user":
+                continue
+            if isinstance(tool, BridgeOutgoingSendTool):
+                continue
+            tools[i] = BridgeOutgoingSendTool(tool, event)
+            replaced += 1
+        if replaced:
+            req.func_tool = ToolSet(tools=tools)
+            logger.info(
+                f"[coopanion-bridge] send_message_to_user redirected to pet bubble "
+                f"(replaced={replaced}, total={len(tools)})"
+            )
 
     def _record_pet_tool(self, event: BridgeEvent, name: str, arguments: dict) -> str:
         if len(event.pet_tool_calls) >= MAX_PET_TOOL_CALLS_PER_TURN:
@@ -1352,7 +1653,64 @@ class CoopanionBridge(Star):
         return tools
 
     # ---------- 桌宠动作队列：AstrBot 一轮 -> 依次还给 Coopanion ----------
-    def _start_pet_turn(self, actions, reply: str) -> dict:
+    async def _store_images_for_coopanion(self, images) -> list[str]:
+        """把 AstrBot 发出来的图片交给 Coopanion 的 World 扩展存进附件库，拿回 log: 句柄。
+
+        走 Coopanion 本机 WebUI 的 panel RPC（POST …/api/webui/providers/world%3Adafeiyu/
+        panels/status/putImage，body {"args":[{mime, base64, name?}]}）；World 扩展只落库不投递，
+        返回 {ok, handle, mime, bytes}。任何一步失败都只记日志、返回已拿到的句柄，不影响文字回复。
+        """
+        if not images:
+            return []
+        base = (self.coopanion_url or "").rstrip("/")
+        if not re.match(r"^https?://", base, re.I):
+            logger.warning(f"[coopanion-bridge] invalid coopanion_url {base!r}; cannot store images")
+            return []
+        url = f"{base}/api/webui/providers/world%3Adafeiyu/panels/status/putImage"
+        handles: list[str] = []
+        failed = 0
+        wanted = list(images)[:MAX_ATTACHMENTS_PER_MESSAGE]
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+                for img in wanted:
+                    data = img.get("bytes") if isinstance(img, dict) else None
+                    mime = str(img.get("mime") or "") if isinstance(img, dict) else ""
+                    if not isinstance(data, (bytes, bytearray)) or not data or not mime:
+                        failed += 1
+                        continue
+                    args = {"mime": mime, "base64": base64.b64encode(bytes(data)).decode("ascii")}
+                    name = img.get("name") if isinstance(img, dict) else None
+                    if isinstance(name, str) and name.strip():
+                        args["name"] = name.strip()[:120]
+                    try:
+                        async with session.post(url, json={"args": [args]}) as resp:
+                            if resp.status != 200:
+                                failed += 1
+                                logger.warning(
+                                    f"[coopanion-bridge] image store failed: HTTP {resp.status} "
+                                    f"(coopanion_url={base!r})"
+                                )
+                                continue
+                            payload = await resp.json(content_type=None)
+                    except Exception as exc:
+                        failed += 1
+                        logger.warning(f"[coopanion-bridge] image store error: {exc!r}")
+                        continue
+                    handle = payload.get("handle") if isinstance(payload, dict) else None
+                    if not isinstance(handle, str) or not handle.startswith("log:"):
+                        failed += 1
+                        logger.warning("[coopanion-bridge] image store returned no log: handle")
+                        continue
+                    handles.append(handle)
+        except Exception as exc:
+            failed += max(0, len(wanted) - len(handles))
+            logger.warning(f"[coopanion-bridge] image store session error: {exc!r}")
+        logger.info(
+            f"[coopanion-bridge] outgoing images: stored={len(handles)}, failed={failed}"
+        )
+        return handles
+
+    async def _start_pet_turn(self, actions, reply: str) -> dict:
         queue: list[dict] = []
         allowed = (
             "pet_act",
@@ -1377,13 +1735,25 @@ class CoopanionBridge(Star):
         has_cua = any(str(item.get("name")).startswith("pet_cua_") for item in queue)
         has_look = any(item.get("name") == "pet_see_self" for item in queue)
         text = (reply or "").strip()
-        if text and not has_ask and not has_cua and not has_look:
-            queue.append(self._tool_action("pet_say", {"script": text}))
+        # AstrBot 这一轮发回来的图片（生图结果等）只跟着自动的 pet_say 走：
+        # 这一轮如果是在等桌宠（pet_ask / 电脑操作 / 看自己）的结果，就先不管图片
+        images = list(getattr(self, "_turn_images", None) or [])
+        self._turn_images = []
+        will_say = bool(text or images) and not has_ask and not has_cua and not has_look
+        handles: list[str] = []
+        if images and will_say:
+            handles = await self._store_images_for_coopanion(images)
+        if will_say and (text or handles):
+            say_args: dict = {"script": text}
+            if handles:
+                say_args["images"] = handles
+            queue.append(self._tool_action("pet_say", say_args))
         queue.append(self._tool_action("end_turn", {}))
         self._pet_queue = queue
         logger.info(
             f"[coopanion-bridge] pet turn plan: "
             f"{[item.get('name') for item in queue]} (text={len(text)} chars, "
+            f"images={len(handles)}, "
             f"dropped_by_ask={bool(text and has_ask)}, dropped_by_cua={bool(text and has_cua)}, "
             f"dropped_by_see_self={bool(text and has_look)})"
         )
@@ -1401,6 +1771,7 @@ class CoopanionBridge(Star):
         self._pet_last_call_id = None
         self._pet_last_name = None
         self._pet_last_arguments = {}
+        self._turn_images = []
 
     def _remember_frame(self, key: str, action: dict):
         """记下某个事件帧第一次返回的动作，供同一帧的重试直接重放。"""
@@ -1547,19 +1918,22 @@ class CoopanionBridge(Star):
             platform = None
         if platform is not None:
             try:
-                direct = getattr(platform, "self_id", None)
-                if direct:
-                    return str(direct)
                 client = platform.get_client() if hasattr(platform, "get_client") else None
                 if client is not None:
-                    direct = getattr(client, "self_id", None)
-                    if direct:
-                        return str(direct)
+                    # aiocqhttp 的 CQHttp 会把任意未知属性名变成 call_action 的 partial
+                    # （getattr(client, "self_id") 得到的是 functools.partial，不是号码），
+                    # 所以只认真正连上的账号：_wsr_api_clients 的键就是 X-Self-ID。
                     clients = getattr(client, "_wsr_api_clients", None)
                     if isinstance(clients, dict):
                         keys = {str(k) for k in clients.keys() if str(k).isdigit()}
                         if len(keys) == 1:
                             return next(iter(keys))
+                    direct = getattr(client, "self_id", None)
+                    if isinstance(direct, (str, int)) and not isinstance(direct, bool) and str(direct).isdigit():
+                        return str(direct)
+                direct = getattr(platform, "self_id", None)
+                if isinstance(direct, (str, int)) and not isinstance(direct, bool) and str(direct).strip():
+                    return str(direct)
             except Exception:
                 pass
         return self.owner_id
@@ -1667,6 +2041,14 @@ class CoopanionBridge(Star):
         async with self._decide_lock:
             return await self._decide_pet(messages)
 
+    def _wake_prefixes(self) -> list:
+        """AstrBot 配置里的唤醒前缀（wake_prefix）；读不到就当没有，全部按普通聊天处理。"""
+        try:
+            cfg = self.context.get_config()
+        except Exception:
+            return []
+        return command_prefixes_from_config(cfg)
+
     async def _decide_pet(self, messages) -> dict:
         last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
         role = last.get("role")
@@ -1707,6 +2089,39 @@ class CoopanionBridge(Star):
                     note = build_attachment_note(n_img, n_aud, failed)
                     if note:
                         prompt = (prompt + "\n\n" + note) if prompt.strip() else note
+                if not refs:
+                    # 主人在桌宠里直接打的 AstrBot 指令（如 "/help"、" /reset"）：
+                    # 不包装成聊天正文，原样交给 AstrBot 管线，让指令过滤器执行
+                    command_text = extract_pet_command(events, self._wake_prefixes())
+                    if command_text is not None:
+                        started = time.monotonic()
+                        reply, actions = await self._ask_astrbot(
+                            command_text,
+                            pet_env=extract_pet_env(messages, include_cua=cua_on),
+                            as_command=True,
+                        )
+                        took = time.monotonic() - started
+                        tags = [t for t, _ in events][:6]
+                        if self.log_content:
+                            logger.info(
+                                f"[coopanion-bridge] asked astrbot ({took:.1f}s) events={tags} "
+                                f"command={command_text[:80]!r} -> {reply[:120]!r} "
+                                f"actions={action_names(actions)}"
+                            )
+                        else:
+                            logger.info(
+                                f"[coopanion-bridge] asked astrbot ({took:.1f}s) events={tags} "
+                                f"command_chars={len(command_text)} reply_chars={len(reply)} "
+                                f"actions={action_names(actions)}"
+                            )
+                        if not reply.strip() and not actions and not (getattr(self, "_turn_images", None) or []):
+                            self._reset_pet_turn()
+                            action = self._tool_action("end_turn", {})
+                            self._remember_frame(frame_key, action)
+                            return action
+                        action = await self._start_pet_turn(actions, reply)
+                        self._remember_frame(frame_key, action)
+                        return action
                 if not prompt.strip():
                     logger.info(
                         f"[coopanion-bridge] frame without usable events ({[t for t, _ in events][:6]}) -> end_turn"
@@ -1740,12 +2155,12 @@ class CoopanionBridge(Star):
                         f"reply_chars={len(reply)} actions={action_names(actions)} "
                         f"attachments={len(attachments)}"
                     )
-                if not reply.strip() and not actions:
+                if not reply.strip() and not actions and not (getattr(self, "_turn_images", None) or []):
                     self._reset_pet_turn()
                     action = self._tool_action("end_turn", {})
                     self._remember_frame(frame_key, action)
                     return action
-                action = self._start_pet_turn(actions, reply)
+                action = await self._start_pet_turn(actions, reply)
                 self._remember_frame(frame_key, action)
                 return action
             # 可能是上一轮 AstrBot 让桌宠做的动作的回执：继续发下一个动作
@@ -1794,10 +2209,10 @@ class CoopanionBridge(Star):
                     f"prompt_chars={len(notice)} reply_chars={len(reply)} "
                     f"actions={action_names(actions)}"
                 )
-            if not reply.strip() and not actions:
+            if not reply.strip() and not actions and not (getattr(self, "_turn_images", None) or []):
                 self._reset_pet_turn()
                 return self._tool_action("end_turn", {})
-            return self._start_pet_turn(actions, reply)
+            return await self._start_pet_turn(actions, reply)
 
         logger.info(f"[coopanion-bridge] last message role={role!r} -> silent stop")
         return {"kind": "text", "text": ""}
@@ -1837,10 +2252,10 @@ class CoopanionBridge(Star):
                 f"result_chars={len(result_text)} reply_chars={len(reply)} "
                 f"actions={action_names(actions)} attachments={len(attachments)}"
             )
-        if not reply.strip() and not actions:
+        if not reply.strip() and not actions and not (getattr(self, "_turn_images", None) or []):
             self._reset_pet_turn()
             return self._tool_action("end_turn", {})
-        return self._start_pet_turn(actions, reply)
+        return await self._start_pet_turn(actions, reply)
 
     async def _continue_after_see_self(self, messages, last, cua_on: bool) -> dict:
         """桌宠拍完了「自己此刻的样子」：读回执文字，取回图片，开一轮新的 AstrBot 回合。"""
@@ -1872,17 +2287,17 @@ class CoopanionBridge(Star):
                 f"result_chars={len(result_text)} reply_chars={len(reply)} "
                 f"actions={action_names(actions)} attachments={len(attachments)}"
             )
-        if not reply.strip() and not actions:
+        if not reply.strip() and not actions and not (getattr(self, "_turn_images", None) or []):
             self._reset_pet_turn()
             return self._tool_action("end_turn", {})
-        return self._start_pet_turn(actions, reply)
+        return await self._start_pet_turn(actions, reply)
 
     @staticmethod
     def _tool_action(name: str, arguments: dict) -> dict:
         return {"kind": "tool", "name": name, "arguments": arguments}
 
     # ---------- AstrBot: 合成私聊事件并等回复 ----------
-    def _build_event(self, text: str, attachments=None):
+    def _build_event(self, text: str, attachments=None, as_command: bool = False):
         owner = self.owner_id
         if not owner:
             raise RuntimeError("owner_id is not configured in the AstrBot plugin settings")
@@ -1943,18 +2358,27 @@ class CoopanionBridge(Star):
         message.raw_message = raw_event
         message.timestamp = now
 
-        event = BridgeEvent(text, message, meta, owner)
+        try:
+            client = platform.get_client() if hasattr(platform, "get_client") else None
+        except Exception:
+            client = None
+        event = BridgeEvent(text, message, meta, owner, wake=not as_command, bot=client)
         return event
 
-    async def _ask_astrbot(self, text: str, pet_env: str = "", attachments=None):
+    async def _ask_astrbot(self, text: str, pet_env: str = "", attachments=None, as_command: bool = False):
         """把一条合成私聊事件交给 AstrBot 管线，返回 (回复文本, AstrBot 叫桌宠做的动作列表)。
 
         attachments 是本轮下载到本机的图片/语音文件；无论结果如何，这一轮结束后都会删掉。
+        as_command=True 用于 "/help" 这类 AstrBot 指令：事件不预置唤醒状态，
+        由 AstrBot 自己的唤醒前缀检查去匹配，再交给指令过滤器执行。
         """
         try:
             async with self._turn_lock:
+                self._turn_images = []
                 try:
-                    if attachments:
+                    if as_command:
+                        event = self._build_event(text, attachments, as_command=True)
+                    elif attachments:
                         event = self._build_event(text, attachments)
                     else:
                         event = self._build_event(text)
@@ -1981,11 +2405,14 @@ class CoopanionBridge(Star):
                             f"[coopanion-bridge] astrbot pipeline timed out after {timeout:.0f}s "
                             f"(captured_chars={len(''.join(event.bridge_parts))})"
                         )
+                        self._turn_images = list(getattr(event, "bridge_images", []) or [])
                         return self.timeout_reply, list(event.pet_tool_calls)
                     await asyncio.sleep(0.05)
                 # 给分段回复的最后一个回调一点收尾时间
                 await asyncio.sleep(0.05)
                 reply = strip_leaked_protocol_tags("".join(event.bridge_parts).strip())
+                # 这一轮 AstrBot 发回来的图片（生图结果等）：交给 _start_pet_turn 转存并附在 pet_say 上
+                self._turn_images = list(getattr(event, "bridge_images", []) or [])
                 return reply, list(event.pet_tool_calls)
         finally:
             self._discard_attachments(attachments)
